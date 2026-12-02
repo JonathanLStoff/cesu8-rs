@@ -116,7 +116,7 @@ impl fmt::Display for Cesu8DecodingError {
 }
 
 /// Which variant of the encoding are we working with?
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Variant {
     /// Regular CESU-8, with '\0' represented by itself.
     Standard,
@@ -181,7 +181,17 @@ fn from_cesu8_internal(bytes: &[u8], variant: Variant) ->
     Result<Cow<str>, Cesu8DecodingError>
 {
     match from_utf8(bytes) {
-        Ok(str) => Ok(Cow::Borrowed(str)),
+        Ok(str) => {
+            let valid = match variant {
+                Variant::Standard => is_valid_cesu8(str),
+                Variant::Java => is_valid_java_cesu8(str),
+            };
+            if valid {
+                Ok(Cow::Borrowed(str))
+            } else {
+                Err(Cesu8DecodingError)
+            }
+        }
         _ => {
             let mut decoded = Vec::with_capacity(bytes.len());
             if decode_from_iter(&mut decoded, &mut bytes.iter(), variant) {
@@ -220,6 +230,70 @@ fn test_from_cesu8() {
     // The spec claims that we are supposed to get 0x10000, not 0xF0000.
     // Since I can't reconcile this example data with the text of the
     // specification, I decided to use a test character from ICU instead.
+}
+
+#[test]
+fn test_from_java_cesu8_nul() {
+    // Java's Modified UTF-8 encodes U+0000 as 0xC0 0x80 and forbids raw 0x00
+    // regardless of whether the rest of the input is valid UTF-8.
+    assert!(from_java_cesu8(&[0x00]).is_err());
+    assert!(from_java_cesu8(&[0x41, 0x00]).is_err());
+    assert!(from_java_cesu8(&[0x00, 0x41]).is_err());
+    assert!(from_java_cesu8(&[0xC0, 0x80, 0x00]).is_err());
+
+    assert_eq!(Cow::Borrowed("A\0"), from_cesu8(&[0x41, 0x00]).unwrap());
+    assert!(from_cesu8(&[0xC0, 0x80]).is_err());
+    assert_eq!(Cow::Borrowed("A\0"),
+               from_java_cesu8(&[0x41, 0xC0, 0x80]).unwrap());
+}
+
+#[test]
+fn test_rejects_four_byte_utf8() {
+    // Supplementary code points must be encoded as 6-byte surrogate pairs in
+    // CESU-8 and Modified UTF-8, never as 4-byte UTF-8 sequences.
+    for &sample in &["\u{10000}", "\u{10401}", "a\u{10401}b", "\u{10FFFF}"][..] {
+        assert!(from_cesu8(sample.as_bytes()).is_err());
+        assert!(from_java_cesu8(sample.as_bytes()).is_err());
+
+        let cesu = to_cesu8(sample);
+        assert_eq!(Cow::Borrowed(sample), from_cesu8(&cesu).unwrap());
+        let java_cesu = to_java_cesu8(sample);
+        assert_eq!(Cow::Borrowed(sample), from_java_cesu8(&java_cesu).unwrap());
+    }
+
+    assert!(from_cesu8(&[0xED, 0xA0, 0x81, 0xED, 0xB0, 0x81,
+                         0xF0, 0x90, 0x90, 0x81]).is_err());
+    assert!(from_java_cesu8(&[0xC0, 0x80,
+                              0xF0, 0x90, 0x90, 0x81]).is_err());
+}
+
+#[test]
+fn test_fast_and_slow_paths_agree() {
+    let cases: &[&[u8]] = &[
+        b"",
+        b"a\xC3\xA9\xE6\x97\xA5",
+        b"A\0B",
+        b"\xC0\x80",
+        b"\xC0\xAF",
+        b"\xE0\x80\x80",
+        b"\xED\xA0\x80",
+        b"\xED\xB0\x80",
+        b"\xED\xA0\x81\xED\xB0\x81",
+        b"\xF0\x90\x90\x81",
+    ];
+    for &bytes in cases {
+        for &variant in &[Variant::Standard, Variant::Java][..] {
+            let mut slow = Vec::new();
+            let slow_ok = decode_from_iter(&mut slow, &mut bytes.iter(), variant);
+            match from_cesu8_internal(bytes, variant) {
+                Ok(decoded) => {
+                    assert!(slow_ok);
+                    assert_eq!(decoded.as_bytes(), &slow[..]);
+                }
+                Err(_) => assert!(!slow_ok),
+            }
+        }
+    }
 }
 
 // Our internal decoder, based on Rust's is_utf8 implementation.
